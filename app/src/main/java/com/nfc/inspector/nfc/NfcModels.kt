@@ -55,7 +55,8 @@ data class EmvCardInfo(
     val notes: List<String>,
     val effectiveDate: String? = null,
     val ncmcVersion: String? = null,
-    val cardLanguage: String? = null
+    val cardLanguage: String? = null,
+    val extraDetails: List<KeyValueItem> = emptyList()
 )
 
 data class MemoryBlock(
@@ -86,7 +87,8 @@ data class NfcScanResult(
     val emvInfo: EmvCardInfo?,
     val memoryBlocks: List<MemoryBlock>,
     val apduLog: List<ApduExchange>,
-    val warnings: List<String>
+    val warnings: List<String>,
+    val detectedValues: List<KeyValueItem> = emptyList()
 ) {
     fun formattedTimestamp(): String {
         val sdf = SimpleDateFormat("dd MMM yyyy, HH:mm:ss", Locale.getDefault())
@@ -117,6 +119,7 @@ data class NfcScanResult(
             emv.cardLanguage?.let { appendLine("Card Language: $it") }
             emv.atc?.let { appendLine("ATC: $it") }
             emv.pinTryCounter?.let { appendLine("PIN Try Counter: $it") }
+            emv.extraDetails.forEach { appendLine("${it.key}: ${it.value}") }
             if (emv.balances.isNotEmpty()) {
                 appendLine("Balances:")
                 emv.balances.forEach { appendLine("  - ${it.label} (${it.tag}): ${it.amount}") }
@@ -130,6 +133,12 @@ data class NfcScanResult(
                 }
             }
             emv.notes.forEach { appendLine("Note: $it") }
+        }
+
+        if (detectedValues.isNotEmpty()) {
+            appendLine()
+            appendLine("--- Detected Values / Counters ---")
+            detectedValues.forEach { appendLine("${it.key}: ${it.value}") }
         }
 
         if (ndefRecords.isNotEmpty()) {

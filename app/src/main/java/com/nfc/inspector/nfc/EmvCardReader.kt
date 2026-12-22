@@ -13,7 +13,8 @@ import java.util.Locale
 
 data class EmvReadOutput(
     val emvInfo: EmvCardInfo?,
-    val apduLog: List<ApduExchange>
+    val apduLog: List<ApduExchange>,
+    val extraDetectedValues: List<KeyValueItem> = emptyList()
 )
 
 object EmvCardReader {
@@ -24,14 +25,21 @@ object EmvCardReader {
     private val KNOWN_AIDS = listOf(
         "A0000005241010" to "RuPay / NCMC",
         "A0000005241020" to "RuPay Debit",
+        "A0000005241011" to "RuPay Credit",
         "A0000000031010" to "Visa",
         "A0000000032010" to "Visa Electron",
+        "A0000000038010" to "Visa Plus",
         "A0000000041010" to "Mastercard",
         "A0000000043060" to "Maestro",
+        "A0000000046000" to "Cirrus",
         "A00000002501" to "American Express",
-        "A0000001523010" to "Discover",
+        "A0000001523010" to "Discover / Diners",
         "A0000000651010" to "JCB",
-        "A000000333010101" to "UnionPay"
+        "A000000333010101" to "UnionPay Debit",
+        "A000000333010102" to "UnionPay Credit",
+        "A000000333010103" to "UnionPay Quasi-Credit",
+        "A0000002771010" to "Interac",
+        "A00000038410" to "EFTPOS"
     )
 
     fun read(isoDep: IsoDep): EmvReadOutput {
@@ -108,13 +116,19 @@ object EmvCardReader {
         var selectedApp: EmvApplicationInfo? = null
 
         if (apps.isNotEmpty()) {
-            selectedApp = apps.first()
-            val (body, sw) = transceive(
-                "SELECT AID ${selectedApp.aid}",
-                buildSelectApdu(selectedApp.aid.hexToBytes())
-            )
-            if (sw == "9000") {
-                selectedAidBody = body
+            // Sort by priority if available (lowest non-zero priority first)
+            val orderedApps = apps.sortedBy { it.priority.toIntOrNull(16)?.takeIf { p -> p > 0 } ?: 99 }
+            for (candidate in orderedApps.take(3)) {
+                val (body, sw) = transceive(
+                    "SELECT AID ${candidate.aid}",
+                    buildSelectApdu(candidate.aid.hexToBytes())
+                )
+                if (sw == "9000") {
+                    selectedApp = candidate
+                    selectedAidBody = body
+                    break
+                }
+                if (sw == "IO") break
             }
         } else {
             for ((aidHex, schemeName) in KNOWN_AIDS) {
@@ -133,8 +147,14 @@ object EmvCardReader {
             }
         }
 
+        // If no EMV application matched, try read-only MIFARE DESFire identification
         if (selectedApp == null) {
-            return EmvReadOutput(emvInfo = null, apduLog = apduLog)
+            val desfireValues = probeDesfireReadOnly(::transceive)
+            return EmvReadOutput(
+                emvInfo = null,
+                apduLog = apduLog,
+                extraDetectedValues = desfireValues
+            )
         }
 
         val collectedTags = LinkedHashMap<String, ByteArray>()
@@ -148,6 +168,7 @@ object EmvCardReader {
 
         // Read ATC BEFORE GPO (important for RuPay/NCMC cards)
         val atcHex = queryCounter("9F36", "ATC", ::transceive)
+        val lastOnlineAtcHex = queryCounter("9F13", "Last Online ATC", ::transceive)
         val pinTryHex = queryCounter("9F17", "PIN Try Counter", ::transceive)
 
         // 2. GET PROCESSING OPTIONS
@@ -162,8 +183,7 @@ object EmvCardReader {
                 NcmcParser.buildNcmcGpoApdu()
             )
             if (ncmcBody.isNotEmpty()) {
-                val gpoNodes = BerTlvParser.parse(ncmcBody)
-                val gpoTags = BerTlvParser.flatten(gpoNodes)
+                val gpoTags = BerTlvParser.flatten(BerTlvParser.parse(ncmcBody))
                 gpoTags.forEach { (k, v) -> if (!collectedTags.containsKey(k)) collectedTags[k] = v }
 
                 val format1 = gpoTags["80"]
@@ -186,17 +206,16 @@ object EmvCardReader {
                 }
             }
 
-            if (ncmcSw == "9000" && ncmcBody.isNotEmpty()) {
-                gpoSucceeded = true
+            gpoSucceeded = if (ncmcSw == "9000" && ncmcBody.isNotEmpty()) {
+                true
             } else {
-                // Fallback to standard PDOL for non-NCMC RuPay debit/credit cards
-                gpoSucceeded = runStandardGpo(collectedTags, ::transceive)
+                runStandardGpo(collectedTags, ::transceive)
             }
         } else {
             gpoSucceeded = runStandardGpo(collectedTags, ::transceive)
         }
 
-        // 3. Read AFL records (plus fallback SFIs 1..4 records 1..3 for RuPay/NCMC cards)
+        // 3. Read AFL records (plus fallback SFIs 1..4 records 1..3 for RuPay/NCMC or when GPO didn't return AFL)
         val recordsToRead = mutableListOf<Pair<Int, Int>>()
         val aflBytes = collectedTags["94"]
         if (aflBytes != null && aflBytes.size >= 4) {
@@ -215,7 +234,7 @@ object EmvCardReader {
             }
         }
 
-        if (isRuPay || !gpoSucceeded) {
+        if (isRuPay || !gpoSucceeded || recordsToRead.isEmpty()) {
             for (sfi in 1..4) {
                 for (rec in 1..3) {
                     val pair = sfi to rec
@@ -225,7 +244,7 @@ object EmvCardReader {
         }
 
         var readCount = 0
-        val maxReads = if (isRuPay) 20 else 14
+        val maxReads = if (isRuPay) 20 else 16
         for ((sfi, rec) in recordsToRead) {
             if (readCount >= maxReads) break
             val (recBody, recSw) = transceive(
@@ -258,13 +277,14 @@ object EmvCardReader {
         }
 
         // Extract card metadata
+        val track2Str = collectedTags["57"]?.toHex("")?.uppercase(Locale.US)
         val rawPan = collectedTags["5A"]?.toHex("")?.trimEnd('F', 'f')
-            ?: collectedTags["57"]?.toHex("")?.substringBefore('D')?.substringBefore('d')
+            ?: track2Str?.substringBefore('D')
         val maskedPan = rawPan?.takeIf { it.length >= 8 }?.let { maskPan(it) }
 
         val expiryRaw = collectedTags["5F24"]?.toHex("")
-            ?: collectedTags["57"]?.toHex("")?.let { t2 ->
-                val sep = t2.indexOfFirst { it == 'D' || it == 'd' }
+            ?: track2Str?.let { t2 ->
+                val sep = t2.indexOfFirst { it == 'D' }
                 if (sep >= 0 && sep + 5 <= t2.length) t2.substring(sep + 1, sep + 5) else null
             }
         val expiryFormatted = expiryRaw?.let {
@@ -279,9 +299,63 @@ object EmvCardReader {
             it.isNotBlank() && it != "/"
         }
 
-        val currencyCode = collectedTags["5F2A"]?.toHex("") ?: collectedTags["9F51"]?.toHex("") ?: ""
+        val currencyCode = collectedTags["5F2A"]?.toHex("")
+            ?: collectedTags["9F42"]?.toHex("")
+            ?: collectedTags["9F51"]?.toHex("")
+            ?: ""
 
-        // 4. Scheme-appropriate read-only GET DATA balance tags (avoids misinterpreting envelope tags)
+        // Rich public EMV details (helpful for debit, credit, meal/food wallet cards)
+        val extraDetails = mutableListOf<KeyValueItem>()
+        if (apps.size > 1) {
+            extraDetails.add(
+                KeyValueItem(
+                    "Other Applications",
+                    apps.drop(1).joinToString(", ") { it.preferredName.ifBlank { it.label }.ifBlank { it.aid } }
+                )
+            )
+        }
+        collectedTags["5F28"]?.toHex("")?.takeIf { it.isNotBlank() }?.let {
+            extraDetails.add(KeyValueItem("Issuer Country", TagDiagnostics.formatCountryCode(it)))
+        }
+        currencyCode.takeIf { it.isNotBlank() }?.let {
+            extraDetails.add(KeyValueItem("Currency", formatIsoCurrencyCode(it)))
+        }
+        collectedTags["5F2D"]?.toString(Charsets.US_ASCII)?.trim()?.takeIf { it.isNotBlank() }?.let {
+            extraDetails.add(KeyValueItem("Language Pref", it))
+        }
+        val serviceCode = collectedTags["5F30"]?.toHex("")?.trimStart('0')
+            ?: track2Str?.let { t2 ->
+                val sep = t2.indexOf('D')
+                if (sep >= 0 && sep + 8 <= t2.length) t2.substring(sep + 5, sep + 8) else null
+            }
+        serviceCode?.takeIf { it.length >= 3 }?.let {
+            extraDetails.add(KeyValueItem("Service Code", it))
+        }
+        collectedTags["5F34"]?.toHex("")?.let {
+            extraDetails.add(KeyValueItem("PAN Seq #", it))
+        }
+        collectedTags["9F07"]?.let {
+            extraDetails.add(KeyValueItem("Usage Control (AUC)", TagDiagnostics.decodeAuc(it)))
+        }
+        lastOnlineAtcHex?.toIntOrNull(16)?.let {
+            extraDetails.add(KeyValueItem("Last Online ATC", it.toString()))
+        }
+        collectedTags["9F14"]?.firstOrNull()?.toInt()?.and(0xFF)?.let {
+            extraDetails.add(KeyValueItem("Lower Offline Limit", it.toString()))
+        }
+        collectedTags["9F23"]?.firstOrNull()?.toInt()?.and(0xFF)?.let {
+            extraDetails.add(KeyValueItem("Upper Offline Limit", it.toString()))
+        }
+        if (collectedTags.isNotEmpty()) {
+            extraDetails.add(
+                KeyValueItem(
+                    "Public Tags Read",
+                    collectedTags.keys.joinToString(", ")
+                )
+            )
+        }
+
+        // 4. Scheme-appropriate read-only GET DATA balance tags
         val extraBalanceTags = when {
             isUnionPay -> listOf(
                 "9F79" to "EC Offline Balance",
@@ -351,7 +425,6 @@ object EmvCardReader {
             val (ncmcTxns, latestHistBal) = NcmcParser.buildTransactions(decodedCsas, effectiveDateIso)
             transactions.addAll(ncmcTxns)
 
-            // Fallback balance from latest transit log entry if DF33 wasn't in GPO
             if (df33BalanceRs == null && latestHistBal != null) {
                 balances.add(
                     EmvBalanceItem(
@@ -391,7 +464,7 @@ object EmvCardReader {
         val scheme = detectScheme(selectedApp.aid, primaryLabel, hasDf33Service)
 
         if (balances.isEmpty()) {
-            notes.add("No unauthenticated offline balance was exposed by this card. Bank/credit cards store account balances on the issuer's server, and some prepaid cards require issuer keys or don't have NCMC offline service enabled.")
+            notes.add("No unauthenticated offline balance was exposed by this card. Bank, credit, and server-backed meal/food wallet cards store account balances on the issuer's server.")
         }
         if (transactions.isEmpty() && logEntry == null && !hasDf33Service) {
             notes.add("This card does not advertise an offline transaction log (tag 9F4D).")
@@ -412,10 +485,76 @@ object EmvCardReader {
                 notes = notes,
                 effectiveDate = effectiveDateIso,
                 ncmcVersion = ncmcVersion,
-                cardLanguage = cardLanguage
+                cardLanguage = cardLanguage,
+                extraDetails = extraDetails
             ),
             apduLog = apduLog
         )
+    }
+
+    /**
+     * Read-only identification of MIFARE DESFire smart cards (often used for door access,
+     * corporate badges, campus cards, and transit).
+     */
+    private fun probeDesfireReadOnly(
+        transceive: (String, ByteArray) -> Pair<ByteArray, String>
+    ): List<KeyValueItem> {
+        val values = mutableListOf<KeyValueItem>()
+        val (part1, sw1) = transceive(
+            "DESFire GetVersion (Frame 1)",
+            byteArrayOf(0x90.toByte(), 0x60, 0x00, 0x00, 0x00)
+        )
+        if (sw1 == "91AF" && part1.size >= 7) {
+            val hwType = part1[1].toInt() and 0xFF
+            val hwMajor = part1[3].toInt() and 0xFF
+            val hwMinor = part1[4].toInt() and 0xFF
+            val storageByte = part1[5].toInt() and 0xFF
+            val approxSize = when (storageByte) {
+                0x16 -> "2 KB"
+                0x18 -> "4 KB"
+                0x1A -> "8 KB"
+                0x1C -> "16 KB"
+                0x1E -> "32 KB"
+                else -> "Storage code %02X".format(storageByte)
+            }
+            values.add(KeyValueItem("DESFire Chip", "Type %02X · HW v$hwMajor.$hwMinor · $approxSize".format(hwType)))
+
+            val (part2, sw2) = transceive(
+                "DESFire GetVersion (Frame 2)",
+                byteArrayOf(0x90.toByte(), 0xAF.toByte(), 0x00, 0x00, 0x00)
+            )
+            if (sw2 == "91AF" && part2.size >= 7) {
+                val swMajor = part2[3].toInt() and 0xFF
+                val swMinor = part2[4].toInt() and 0xFF
+                values.add(KeyValueItem("DESFire SW Version", "v$swMajor.$swMinor"))
+                transceive("DESFire GetVersion (Frame 3)", byteArrayOf(0x90.toByte(), 0xAF.toByte(), 0x00, 0x00, 0x00))
+            }
+
+            // List public unauthenticated application IDs if allowed
+            val (aidResp, aidSw) = transceive(
+                "DESFire GetApplicationIDs",
+                byteArrayOf(0x90.toByte(), 0x6A, 0x00, 0x00, 0x00)
+            )
+            if (aidSw == "9100") {
+                if (aidResp.isEmpty()) {
+                    values.add(KeyValueItem("DESFire Apps", "None listed (empty or auth required)"))
+                } else {
+                    val appIds = mutableListOf<String>()
+                    var idx = 0
+                    while (idx + 2 < aidResp.size) {
+                        val idHex = "%02X%02X%02X".format(
+                            aidResp[idx + 2].toInt() and 0xFF,
+                            aidResp[idx + 1].toInt() and 0xFF,
+                            aidResp[idx].toInt() and 0xFF
+                        )
+                        appIds.add(idHex)
+                        idx += 3
+                    }
+                    values.add(KeyValueItem("DESFire App IDs (${appIds.size})", appIds.joinToString(", ")))
+                }
+            }
+        }
+        return values
     }
 
     private fun runStandardGpo(
@@ -568,15 +707,19 @@ object EmvCardReader {
             upperAid.startsWith("A000000003") || upperLabel.contains("VISA") -> "Visa"
             upperAid.startsWith("A000000004") || upperLabel.contains("MASTER") || upperLabel.contains("MAESTRO") -> "Mastercard"
             upperAid.startsWith("A000000025") || upperLabel.contains("AMEX") -> "American Express"
-            upperAid.startsWith("A000000152") || upperLabel.contains("DISCOVER") -> "Discover"
+            upperAid.startsWith("A000000152") || upperLabel.contains("DISCOVER") || upperLabel.contains("DINERS") -> "Discover / Diners"
             upperAid.startsWith("A000000065") || upperLabel.contains("JCB") -> "JCB"
             upperAid.startsWith("A000000333") || upperLabel.contains("UNION") -> "UnionPay"
+            upperAid.startsWith("A000000277") -> "Interac"
+            upperAid.startsWith("A000000384") -> "EFTPOS"
             else -> if (label.isNotBlank()) label else "EMV / Smart Card"
         }
     }
 
     private fun describeSw(sw: String): String = when (sw.uppercase()) {
         "9000" -> "OK"
+        "9100" -> "DESFire OK"
+        "91AF" -> "DESFire additional frame"
         "6A82" -> "File / application not found"
         "6A83" -> "Record not found"
         "6A88" -> "Referenced data not found"

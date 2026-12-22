@@ -17,6 +17,7 @@ import java.util.UUID
 
 object NfcTagReader {
 
+    // Standard, publicly documented factory/forum keys only (never brute-forcing).
     private val DEFAULT_MIFARE_KEYS = listOf(
         MifareClassic.KEY_DEFAULT,
         MifareClassic.KEY_MIFARE_APPLICATION_DIRECTORY,
@@ -27,11 +28,16 @@ object NfcTagReader {
         val uidHex = tag.id?.toHex(":") ?: "Unknown"
         val techList = tag.techList.map { it.substringAfterLast('.') }
         val properties = mutableListOf<KeyValueItem>()
+        val detectedValues = mutableListOf<KeyValueItem>()
         val ndefRecords = mutableListOf<NdefRecordInfo>()
         val memoryBlocks = mutableListOf<MemoryBlock>()
         val apduLog = mutableListOf<ApduExchange>()
         val warnings = mutableListOf<String>()
         var emvInfo: EmvCardInfo? = null
+        var chipHint: String? = null
+
+        // Multi-format UIDs (useful for door access badges, water ATM cards, inventory tags)
+        properties.addAll(TagDiagnostics.formatUidVariants(tag.id))
 
         // 1. NDEF
         Ndef.get(tag)?.let { ndef ->
@@ -57,8 +63,12 @@ object NfcTagReader {
 
         // 2. NfcA (ISO 14443-3A)
         NfcA.get(tag)?.let { nfcA ->
-            properties.add(KeyValueItem("NfcA ATQA", nfcA.atqa.toHex()))
-            properties.add(KeyValueItem("NfcA SAK", "%02X".format(nfcA.sak.toInt() and 0xFF)))
+            val atqa = nfcA.atqa
+            val sak = nfcA.sak.toInt() and 0xFF
+            chipHint = TagDiagnostics.identifyChipFromAtqaSak(atqa, sak)
+            detectedValues.add(KeyValueItem("Chip Type", chipHint!!))
+            properties.add(KeyValueItem("NfcA ATQA", atqa.toHex()))
+            properties.add(KeyValueItem("NfcA SAK", "%02X".format(sak)))
             properties.add(KeyValueItem("NfcA Max Transceive", "${nfcA.maxTransceiveLength} bytes"))
         }
 
@@ -71,6 +81,9 @@ object NfcTagReader {
 
         // 4. NfcF (FeliCa)
         NfcF.get(tag)?.let { nfcF ->
+            val sysCodeHex = nfcF.systemCode.toHex("")
+            val sysDesc = TagDiagnostics.describeFelicaSystemCode(sysCodeHex)
+            detectedValues.add(KeyValueItem("FeliCa System", sysDesc))
             properties.add(KeyValueItem("FeliCa Manufacturer (PMm)", nfcF.manufacturer.toHex()))
             properties.add(KeyValueItem("FeliCa System Code", nfcF.systemCode.toHex()))
             properties.add(KeyValueItem("FeliCa Max Transceive", "${nfcF.maxTransceiveLength} bytes"))
@@ -81,10 +94,10 @@ object NfcTagReader {
             properties.add(KeyValueItem("NfcV DSFID", "%02X".format(nfcV.dsfId.toInt() and 0xFF)))
             properties.add(KeyValueItem("NfcV Response Flags", "%02X".format(nfcV.responseFlags.toInt() and 0xFF)))
             properties.add(KeyValueItem("NfcV Max Transceive", "${nfcV.maxTransceiveLength} bytes"))
-            readNfcVBlocks(nfcV, properties, memoryBlocks, warnings)
+            readNfcV(nfcV, properties, detectedValues, memoryBlocks, warnings)
         }
 
-        // 6. IsoDep (EMV / NCMC / Smart Cards / DESFire)
+        // 6. IsoDep (EMV / NCMC / Food Wallet / DESFire / Door Access Smart Cards)
         IsoDep.get(tag)?.let { isoDep ->
             try {
                 isoDep.connect()
@@ -101,6 +114,7 @@ object NfcTagReader {
                 val emvOut = EmvCardReader.read(isoDep)
                 emvInfo = emvOut.emvInfo
                 apduLog.addAll(emvOut.apduLog)
+                detectedValues.addAll(emvOut.extraDetectedValues)
             } catch (e: IOException) {
                 warnings.add("IsoDep connection error: ${e.message ?: "tag lost"}")
             } finally {
@@ -108,20 +122,22 @@ object NfcTagReader {
             }
         }
 
-        // 7. MifareClassic (read-only using standard default keys only)
+        // 7. MifareClassic (read-only using standard factory keys + NXP Value Block decoding)
         MifareClassic.get(tag)?.let { mfc ->
-            readMifareClassic(mfc, properties, memoryBlocks, warnings)
+            readMifareClassic(mfc, properties, detectedValues, memoryBlocks, warnings)
         }
 
-        // 8. MifareUltralight
+        // 8. MifareUltralight / NTAG
         MifareUltralight.get(tag)?.let { mfu ->
-            readMifareUltralight(mfu, properties, memoryBlocks, warnings)
+            readMifareUltralight(mfu, properties, detectedValues, memoryBlocks, warnings)
         }
 
         val (title, category, highlight) = summarizeScan(
             techList = techList,
             emvInfo = emvInfo,
             ndefRecords = ndefRecords,
+            detectedValues = detectedValues,
+            chipHint = chipHint,
             uidHex = uidHex
         )
 
@@ -138,13 +154,15 @@ object NfcTagReader {
             emvInfo = emvInfo,
             memoryBlocks = memoryBlocks,
             apduLog = apduLog,
-            warnings = warnings
+            warnings = warnings,
+            detectedValues = detectedValues
         )
     }
 
     private fun readMifareClassic(
         mfc: MifareClassic,
         properties: MutableList<KeyValueItem>,
+        detectedValues: MutableList<KeyValueItem>,
         memoryBlocks: MutableList<MemoryBlock>,
         warnings: MutableList<String>
     ) {
@@ -163,6 +181,7 @@ object NfcTagReader {
 
             var lockedSectors = 0
             var readableSectors = 0
+            var valueBlockCount = 0
 
             for (sector in 0 until mfc.sectorCount) {
                 val authenticated = DEFAULT_MIFARE_KEYS.any { key ->
@@ -194,11 +213,19 @@ object NfcTagReader {
                     val blockIndex = firstBlock + b
                     try {
                         val data = mfc.readBlock(blockIndex)
+                        val isDataBlock = (b < blockCount - 1) && !(sector == 0 && b == 0)
+                        val valueInt = if (isDataBlock) TagDiagnostics.parseMifareValueBlock(data) else null
+                        if (valueInt != null) {
+                            valueBlockCount++
+                            detectedValues.add(
+                                KeyValueItem("Value Block S$sector/B$blockIndex", "$valueInt (raw unit)")
+                            )
+                        }
                         memoryBlocks.add(
                             MemoryBlock(
                                 label = "S$sector / B$blockIndex",
                                 hex = data.toHex(),
-                                ascii = data.toAsciiSafe()
+                                ascii = if (valueInt != null) "VAL=$valueInt | ${data.toAsciiSafe()}" else data.toAsciiSafe()
                             )
                         )
                     } catch (_: IOException) {
@@ -214,8 +241,17 @@ object NfcTagReader {
                 }
             }
 
+            detectedValues.add(
+                KeyValueItem(
+                    "MIFARE Access",
+                    "$readableSectors / ${mfc.sectorCount} sectors readable (factory keys)"
+                )
+            )
+            if (valueBlockCount == 0 && lockedSectors > 0) {
+                warnings.add("Water ATM, door access, and prepaid MIFARE cards commonly store balances/credentials inside protected sectors using issuer-specific keys.")
+            }
             if (lockedSectors > 0) {
-                warnings.add("$lockedSectors of ${mfc.sectorCount} MIFARE sectors are protected with non-default keys ($readableSectors readable).")
+                warnings.add("$lockedSectors of ${mfc.sectorCount} MIFARE sectors are protected with non-default keys.")
             }
         } catch (e: IOException) {
             warnings.add("MIFARE Classic read error: ${e.message ?: "tag lost"}")
@@ -227,27 +263,30 @@ object NfcTagReader {
     private fun readMifareUltralight(
         mfu: MifareUltralight,
         properties: MutableList<KeyValueItem>,
+        detectedValues: MutableList<KeyValueItem>,
         memoryBlocks: MutableList<MemoryBlock>,
         warnings: MutableList<String>
     ) {
         try {
             mfu.connect()
             val typeStr = when (mfu.type) {
-                MifareUltralight.TYPE_ULTRALIGHT -> "Ultralight"
+                MifareUltralight.TYPE_ULTRALIGHT -> "Ultralight / NTAG"
                 MifareUltralight.TYPE_ULTRALIGHT_C -> "Ultralight C"
                 else -> "Unknown"
             }
             properties.add(KeyValueItem("MIFARE Type", "MIFARE $typeStr"))
 
-            // Read up to 48 pages in 4-page (16-byte) chunks, stopping gracefully at end of tag
+            // Read up to 64 pages in 4-page (16-byte) chunks, stopping gracefully at end of tag
+            val pageData = mutableListOf<ByteArray>()
             var page = 0
-            while (page < 48) {
+            while (page < 64) {
                 try {
                     val chunk = mfu.readPages(page)
                     for (sub in 0 until 4) {
                         val offset = sub * 4
                         if (offset + 4 <= chunk.size) {
                             val pageBytes = chunk.copyOfRange(offset, offset + 4)
+                            pageData.add(pageBytes)
                             memoryBlocks.add(
                                 MemoryBlock(
                                     label = "Page %02d".format(page + sub),
@@ -262,6 +301,28 @@ object NfcTagReader {
                     break
                 }
             }
+
+            // Inspect Capability Container (Page 3) for NTAG size hints
+            if (pageData.size > 3) {
+                val cc = pageData[3]
+                val magic = cc[0].toInt() and 0xFF
+                val sizeByte = cc[2].toInt() and 0xFF
+                if (magic == 0xE1 && sizeByte > 0) {
+                    val userBytes = sizeByte * 8
+                    val ntagHint = when (userBytes) {
+                        144 -> "NTAG213 (~144 B user)"
+                        504 -> "NTAG215 (~504 B user)"
+                        888 -> "NTAG216 (~888 B user)"
+                        48 -> "Ultralight (~48 B user)"
+                        else -> "Type 2 Tag ($userBytes B user)"
+                    }
+                    detectedValues.add(KeyValueItem("Type 2 Layout", ntagHint))
+                    properties.add(KeyValueItem("Capability Container (CC)", cc.toHex()))
+                }
+            }
+            if (pageData.isNotEmpty()) {
+                detectedValues.add(KeyValueItem("Pages Read", "${pageData.size} pages (${pageData.size * 4} bytes)"))
+            }
         } catch (e: IOException) {
             warnings.add("MIFARE Ultralight read error: ${e.message ?: "tag lost"}")
         } finally {
@@ -269,17 +330,50 @@ object NfcTagReader {
         }
     }
 
-    private fun readNfcVBlocks(
+    private fun readNfcV(
         nfcV: NfcV,
         properties: MutableList<KeyValueItem>,
+        detectedValues: MutableList<KeyValueItem>,
         memoryBlocks: MutableList<MemoryBlock>,
         warnings: MutableList<String>
     ) {
         try {
             nfcV.connect()
-            // Read first 16 blocks safely via ISO 15693 Read Single Block (0x20)
+            var maxBlocksToRead = 32
+
+            // Try ISO 15693 Get System Information (0x2B)
+            try {
+                val sysResp = nfcV.transceive(byteArrayOf(0x02, 0x2B))
+                if (sysResp.size >= 10 && sysResp[0].toInt() == 0x00) {
+                    val infoFlags = sysResp[1].toInt() and 0xFF
+                    var idx = 10 // skip flag + infoFlag + 8-byte UID
+                    if ((infoFlags and 0x01) != 0 && idx < sysResp.size) {
+                        properties.add(KeyValueItem("NfcV Info DSFID", "%02X".format(sysResp[idx].toInt() and 0xFF)))
+                        idx++
+                    }
+                    if ((infoFlags and 0x02) != 0 && idx < sysResp.size) {
+                        properties.add(KeyValueItem("NfcV AFI", "%02X".format(sysResp[idx].toInt() and 0xFF)))
+                        idx++
+                    }
+                    if ((infoFlags and 0x04) != 0 && idx + 1 < sysResp.size) {
+                        val numBlocks = (sysResp[idx].toInt() and 0xFF) + 1
+                        val blockSize = (sysResp[idx + 1].toInt() and 0x1F) + 1
+                        maxBlocksToRead = numBlocks.coerceAtMost(64)
+                        detectedValues.add(KeyValueItem("ISO 15693 Memory", "$numBlocks blocks × $blockSize B = ${numBlocks * blockSize} B"))
+                        properties.add(KeyValueItem("NfcV Total Blocks", "$numBlocks"))
+                        properties.add(KeyValueItem("NfcV Block Size", "$blockSize bytes"))
+                        idx += 2
+                    }
+                    if ((infoFlags and 0x08) != 0 && idx < sysResp.size) {
+                        properties.add(KeyValueItem("NfcV IC Ref", "%02X".format(sysResp[idx].toInt() and 0xFF)))
+                    }
+                }
+            } catch (_: IOException) {
+            }
+
+            // Read blocks via ISO 15693 Read Single Block (0x20)
             var readCount = 0
-            for (block in 0 until 16) {
+            for (block in 0 until maxBlocksToRead) {
                 val cmd = byteArrayOf(0x02, 0x20, block.toByte())
                 val resp = try {
                     nfcV.transceive(cmd)
@@ -314,23 +408,31 @@ object NfcTagReader {
         techList: List<String>,
         emvInfo: EmvCardInfo?,
         ndefRecords: List<NdefRecordInfo>,
+        detectedValues: List<KeyValueItem>,
+        chipHint: String?,
         uidHex: String
     ): Triple<String, String, String?> {
         if (emvInfo != null) {
             val title = emvInfo.primaryLabel.ifBlank { emvInfo.detectedScheme }
             val highlight = emvInfo.balances.firstOrNull()?.let { "${it.label}: ${it.amount}" }
                 ?: emvInfo.maskedPan
-            return Triple(title, "EMV / Smart Card", highlight)
+            return Triple(title, emvInfo.detectedScheme, highlight)
+        }
+        val desfireChip = detectedValues.firstOrNull { it.key == "DESFire Chip" }
+        if (desfireChip != null) {
+            val apps = detectedValues.firstOrNull { it.key.startsWith("DESFire App IDs") }
+            return Triple("MIFARE DESFire", "Smart Card / Access", apps?.value ?: desfireChip.value)
         }
         if (ndefRecords.isNotEmpty()) {
             val first = ndefRecords.first()
             val title = first.summary
             val highlight = first.payloadText.takeIf { it.isNotBlank() }?.take(80)
-            return Triple(title, "NDEF Tag", highlight)
+            return Triple(title, chipHint ?: "NDEF Tag", highlight)
         }
+        val valueBlock = detectedValues.firstOrNull { it.key.startsWith("Value Block") }
         val category = when {
             techList.contains("MifareClassic") -> "MIFARE Classic"
-            techList.contains("MifareUltralight") -> "MIFARE Ultralight"
+            techList.contains("MifareUltralight") -> "MIFARE Ultralight / NTAG"
             techList.contains("NfcF") -> "FeliCa (NfcF)"
             techList.contains("NfcV") -> "ISO 15693 (NfcV)"
             techList.contains("IsoDep") -> "ISO-DEP Smart Card"
@@ -338,7 +440,9 @@ object NfcTagReader {
             techList.contains("NfcA") -> "ISO 14443-3A"
             else -> "NFC Tag"
         }
-        return Triple(category, category, "UID: $uidHex")
+        val title = chipHint?.takeIf { it.isNotBlank() } ?: category
+        val highlight = valueBlock?.let { "${it.key}: ${it.value}" } ?: "UID: $uidHex"
+        return Triple(title, category, highlight)
     }
 
     private inline fun safeClose(action: () -> Unit) {

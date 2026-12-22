@@ -72,6 +72,9 @@ class ScanHistoryStore(context: Context) {
                 put("effectiveDate", emv.effectiveDate ?: JSONObject.NULL)
                 put("ncmcVersion", emv.ncmcVersion ?: JSONObject.NULL)
                 put("cardLanguage", emv.cardLanguage ?: JSONObject.NULL)
+                put("extraDetails", JSONArray().apply {
+                    emv.extraDetails.forEach { put(JSONObject().put("k", it.key).put("v", it.value)) }
+                })
                 put("notes", JSONArray(emv.notes))
                 put("applications", JSONArray().apply {
                     emv.applications.forEach {
@@ -106,6 +109,9 @@ class ScanHistoryStore(context: Context) {
                 })
             })
         }
+        put("detectedValues", JSONArray().apply {
+            r.detectedValues.forEach { put(JSONObject().put("k", it.key).put("v", it.value)) }
+        })
         put("memoryBlocks", JSONArray().apply {
             r.memoryBlocks.forEach {
                 put(
@@ -189,8 +195,15 @@ class ScanHistoryStore(context: Context) {
                 notes = e.optJSONArray("notes").toStringList(),
                 effectiveDate = e.optNullableString("effectiveDate"),
                 ncmcVersion = e.optNullableString("ncmcVersion"),
-                cardLanguage = e.optNullableString("cardLanguage")
+                cardLanguage = e.optNullableString("cardLanguage"),
+                extraDetails = e.optJSONArray("extraDetails").mapObjects {
+                    KeyValueItem(it.optString("k"), it.optString("v"))
+                }
             )
+        }
+
+        val detectedValues = o.optJSONArray("detectedValues").mapObjects {
+            KeyValueItem(it.optString("k"), it.optString("v"))
         }
 
         val memoryBlocks = o.optJSONArray("memoryBlocks").mapObjects {
@@ -225,7 +238,8 @@ class ScanHistoryStore(context: Context) {
             emvInfo = emvInfo,
             memoryBlocks = memoryBlocks,
             apduLog = apduLog,
-            warnings = warnings
+            warnings = warnings,
+            detectedValues = detectedValues
         )
     }
 

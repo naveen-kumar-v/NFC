@@ -354,7 +354,7 @@ private fun ScanReadyScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("IsoDep/EMV", "NDEF", "NfcA", "NfcB", "FeliCa", "NfcV", "MIFARE").forEach { tech ->
+                listOf("EMV/NCMC", "DESFire", "NDEF", "MIFARE", "NTAG", "FeliCa", "NfcV", "NfcA/B").forEach { tech ->
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(6.dp)
@@ -368,6 +368,12 @@ private fun ScanReadyScreen(
                     }
                 }
             }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                "v1.2.0 · Strictly Read-Only",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+            )
         }
     }
 }
@@ -585,12 +591,26 @@ private fun ScanDetailScreen(scan: NfcScanResult) {
                                 emv.applications.forEach { app ->
                                     KeyValueRow("AID", app.aid, monospace = true)
                                 }
+                                emv.extraDetails.forEach { detail ->
+                                    KeyValueRow(detail.key, detail.value)
+                                }
                             }
                         }
 
                         if (emv.notes.isNotEmpty()) {
                             item {
                                 InfoBanner(messages = emv.notes)
+                            }
+                        }
+                    }
+
+                    // Detected chip info, MIFARE value blocks, DESFire apps, FeliCa system, ISO 15693 memory
+                    if (scan.detectedValues.isNotEmpty()) {
+                        item {
+                            SectionCard(title = "Card / Chip Highlights", icon = Icons.Default.Info) {
+                                scan.detectedValues.forEach { item ->
+                                    KeyValueRow(item.key, item.value, monospace = true)
+                                }
                             }
                         }
                     }
