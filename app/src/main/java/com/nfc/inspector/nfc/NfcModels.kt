@@ -36,7 +36,9 @@ data class EmvTransactionEntry(
     val amount: String,
     val currency: String,
     val txnType: String,
-    val rawHex: String
+    val rawHex: String,
+    val balanceAfter: String? = null,
+    val details: String? = null
 )
 
 data class EmvCardInfo(
@@ -50,7 +52,10 @@ data class EmvCardInfo(
     val atc: String?,
     val pinTryCounter: String?,
     val transactions: List<EmvTransactionEntry>,
-    val notes: List<String>
+    val notes: List<String>,
+    val effectiveDate: String? = null,
+    val ncmcVersion: String? = null,
+    val cardLanguage: String? = null
 )
 
 data class MemoryBlock(
@@ -106,7 +111,10 @@ data class NfcScanResult(
             if (emv.primaryLabel.isNotBlank()) appendLine("Label: ${emv.primaryLabel}")
             emv.maskedPan?.let { appendLine("PAN (masked): $it") }
             emv.expiryDate?.let { appendLine("Expiry: $it") }
+            emv.effectiveDate?.let { appendLine("Effective Date: $it") }
             emv.cardholderName?.let { appendLine("Cardholder: $it") }
+            emv.ncmcVersion?.let { appendLine("NCMC Version: $it") }
+            emv.cardLanguage?.let { appendLine("Card Language: $it") }
             emv.atc?.let { appendLine("ATC: $it") }
             emv.pinTryCounter?.let { appendLine("PIN Try Counter: $it") }
             if (emv.balances.isNotEmpty()) {
@@ -116,7 +124,9 @@ data class NfcScanResult(
             if (emv.transactions.isNotEmpty()) {
                 appendLine("Offline Transactions (${emv.transactions.size}):")
                 emv.transactions.forEach { tx ->
-                    appendLine("  - ${tx.date} ${tx.time} | ${tx.amount} | ${tx.txnType}")
+                    val balPart = tx.balanceAfter?.let { " | Bal: $it" } ?: ""
+                    val detailPart = tx.details?.let { " ($it)" } ?: ""
+                    appendLine("  - ${tx.date} ${tx.time} | ${tx.amount} | ${tx.txnType}$balPart$detailPart")
                 }
             }
             emv.notes.forEach { appendLine("Note: $it") }

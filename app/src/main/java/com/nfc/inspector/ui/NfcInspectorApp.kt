@@ -520,6 +520,24 @@ private fun ScanDetailScreen(scan: NfcScanResult) {
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
                                 )
+                                scan.emvInfo?.balances?.firstOrNull()?.let { primaryBal ->
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.16f)
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Text(
+                                        primaryBal.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                                    )
+                                    Text(
+                                        primaryBal.amount,
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF4ADE80)
+                                    )
+                                }
                             }
                         }
                     }
@@ -558,7 +576,10 @@ private fun ScanDetailScreen(scan: NfcScanResult) {
                                 if (emv.primaryLabel.isNotBlank()) KeyValueRow("Application Label", emv.primaryLabel)
                                 emv.maskedPan?.let { KeyValueRow("Card Number (Masked)", it, monospace = true) }
                                 emv.expiryDate?.let { KeyValueRow("Expiry", it) }
+                                emv.effectiveDate?.let { KeyValueRow("Effective Date", it) }
                                 emv.cardholderName?.let { KeyValueRow("Cardholder", it) }
+                                emv.ncmcVersion?.let { KeyValueRow("NCMC Version", it) }
+                                emv.cardLanguage?.let { KeyValueRow("Card Language", it) }
                                 emv.atc?.let { KeyValueRow("App Txn Counter (ATC)", it) }
                                 emv.pinTryCounter?.let { KeyValueRow("PIN Try Counter", it) }
                                 emv.applications.forEach { app ->
@@ -634,15 +655,32 @@ private fun ScanDetailScreen(scan: NfcScanResult) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(tx.txnType, fontWeight = FontWeight.Medium)
                                         Text(
                                             "${tx.date} ${tx.time}".trim(),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        tx.details?.let { detail ->
+                                            Text(
+                                                detail,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                            )
+                                        }
                                     }
-                                    Text(tx.amount, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(tx.amount, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                        tx.balanceAfter?.let { bal ->
+                                            Text(
+                                                "Bal: $bal",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFF4ADE80)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

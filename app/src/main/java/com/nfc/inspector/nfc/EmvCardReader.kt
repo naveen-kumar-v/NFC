@@ -34,13 +34,6 @@ object EmvCardReader {
         "A000000333010101" to "UnionPay"
     )
 
-    private val BALANCE_TAGS = listOf(
-        "9F79" to "Offline Available Balance",
-        "9F5D" to "Available Offline Spending Amount",
-        "9F50" to "Offline Accumulator Balance",
-        "9F77" to "Offline Balance Limit"
-    )
-
     fun read(isoDep: IsoDep): EmvReadOutput {
         val apduLog = mutableListOf<ApduExchange>()
         val notes = mutableListOf<String>()
@@ -83,8 +76,7 @@ object EmvCardReader {
         val (ppseBody, ppseSw) = transceive("SELECT PPSE (2PAY.SYS.DDF01)", buildSelectApdu(PPSE_AID))
         if (ppseSw == "9000" && ppseBody.isNotEmpty()) {
             val ppseNodes = BerTlvParser.parse(ppseBody)
-            val appTemplates = BerTlvParser.findAll(ppseNodes, "61")
-            for (tpl in appTemplates) {
+            for (tpl in BerTlvParser.findAll(ppseNodes, "61")) {
                 val tags = BerTlvParser.flatten(tpl.children)
                 val aid = tags["4F"]?.toHex("") ?: continue
                 val label = tags["50"]?.toString(Charsets.US_ASCII)?.trim() ?: ""
@@ -93,7 +85,6 @@ object EmvCardReader {
                 apps.add(EmvApplicationInfo(aid = aid, label = label, preferredName = pref, priority = priority))
             }
         } else {
-            // Try PSE fallback
             val (pseBody, pseSw) = transceive("SELECT PSE (1PAY.SYS.DDF01)", buildSelectApdu(PSE_AID))
             if (pseSw == "9000" && pseBody.isNotEmpty()) {
                 val pseTags = BerTlvParser.flatten(BerTlvParser.parse(pseBody))
@@ -101,8 +92,7 @@ object EmvCardReader {
                 if (sfi != null) {
                     val (recBody, recSw) = transceive("READ RECORD (PSE SFI $sfi #1)", buildReadRecordApdu(sfi, 1))
                     if (recSw == "9000" && recBody.isNotEmpty()) {
-                        val recNodes = BerTlvParser.parse(recBody)
-                        BerTlvParser.findAll(recNodes, "61").forEach { tpl ->
+                        BerTlvParser.findAll(BerTlvParser.parse(recBody), "61").forEach { tpl ->
                             val tags = BerTlvParser.flatten(tpl.children)
                             val aid = tags["4F"]?.toHex("") ?: return@forEach
                             val label = tags["50"]?.toString(Charsets.US_ASCII)?.trim() ?: ""
@@ -113,8 +103,8 @@ object EmvCardReader {
             }
         }
 
-        // If PPSE/PSE didn't list apps, try known AIDs gently
-        var selectedAidBody: ByteArray = ByteArray(0)
+        // Select first discovered AID, or probe known AIDs
+        var selectedAidBody = ByteArray(0)
         var selectedApp: EmvApplicationInfo? = null
 
         if (apps.isNotEmpty()) {
@@ -152,60 +142,161 @@ object EmvCardReader {
             collectedTags.putAll(BerTlvParser.flatten(BerTlvParser.parse(selectedAidBody)))
         }
 
-        // 2. GET PROCESSING OPTIONS (safe read-only PDOL data)
-        val pdolBytes = collectedTags["9F38"]
-        val pdolData = buildPdolData(pdolBytes)
-        val gpoDataField = byteArrayOf(0x83.toByte(), pdolData.size.toByte()) + pdolData
-        val gpoApdu = byteArrayOf(
-            0x80.toByte(), 0xA8.toByte(), 0x00, 0x00,
-            gpoDataField.size.toByte()
-        ) + gpoDataField + byteArrayOf(0x00)
+        val isRuPay = selectedApp.aid.uppercase(Locale.US).startsWith("A000000524")
+        val isUnionPay = selectedApp.aid.uppercase(Locale.US).startsWith("A000000333")
+        val isVisa = selectedApp.aid.uppercase(Locale.US).startsWith("A000000003")
 
-        val (gpoBody, gpoSw) = transceive("GET PROCESSING OPTIONS", gpoApdu)
-        if (gpoSw == "9000" && gpoBody.isNotEmpty()) {
-            val gpoNodes = BerTlvParser.parse(gpoBody)
-            val gpoTags = BerTlvParser.flatten(gpoNodes)
-            gpoTags.forEach { (k, v) -> if (!collectedTags.containsKey(k)) collectedTags[k] = v }
+        // Read ATC BEFORE GPO (important for RuPay/NCMC cards)
+        val atcHex = queryCounter("9F36", "ATC", ::transceive)
+        val pinTryHex = queryCounter("9F17", "PIN Try Counter", ::transceive)
 
-            // Parse Format 1 (tag 80: 2 bytes AIP + rest AFL)
-            val format1 = gpoTags["80"]
-            if (format1 != null && format1.size >= 6) {
-                val afl = format1.copyOfRange(2, format1.size)
-                collectedTags["94"] = afl
+        // 2. GET PROCESSING OPTIONS
+        val balances = mutableListOf<EmvBalanceItem>()
+        var hasDf33Service = false
+        var df33BalanceRs: Double? = null
+
+        val gpoSucceeded: Boolean
+        if (isRuPay) {
+            val (ncmcBody, ncmcSw) = transceive(
+                "GET PROCESSING OPTIONS (RuPay/NCMC PDOL)",
+                NcmcParser.buildNcmcGpoApdu()
+            )
+            if (ncmcBody.isNotEmpty()) {
+                val gpoNodes = BerTlvParser.parse(ncmcBody)
+                val gpoTags = BerTlvParser.flatten(gpoNodes)
+                gpoTags.forEach { (k, v) -> if (!collectedTags.containsKey(k)) collectedTags[k] = v }
+
+                val format1 = gpoTags["80"]
+                if (format1 != null && format1.size >= 6) {
+                    collectedTags["94"] = format1.copyOfRange(2, format1.size)
+                }
+
+                gpoTags["DF33"]?.takeIf { it.isNotEmpty() }?.let { df33Bytes ->
+                    hasDf33Service = true
+                    df33BalanceRs = NcmcParser.parseDf33Balance(df33Bytes)
+                    df33BalanceRs?.let { bal ->
+                        balances.add(
+                            EmvBalanceItem(
+                                label = "NCMC Offline Wallet Balance",
+                                amount = NcmcParser.formatInr(bal),
+                                tag = "DF33"
+                            )
+                        )
+                    }
+                }
             }
+
+            if (ncmcSw == "9000" && ncmcBody.isNotEmpty()) {
+                gpoSucceeded = true
+            } else {
+                // Fallback to standard PDOL for non-NCMC RuPay debit/credit cards
+                gpoSucceeded = runStandardGpo(collectedTags, ::transceive)
+            }
+        } else {
+            gpoSucceeded = runStandardGpo(collectedTags, ::transceive)
         }
 
-        // 3. Read AFL records (capped at 12 reads for speed and safety)
+        // 3. Read AFL records (plus fallback SFIs 1..4 records 1..3 for RuPay/NCMC cards)
+        val recordsToRead = mutableListOf<Pair<Int, Int>>()
         val aflBytes = collectedTags["94"]
         if (aflBytes != null && aflBytes.size >= 4) {
-            var reads = 0
             var i = 0
-            while (i + 3 < aflBytes.size && reads < 12) {
+            while (i + 3 < aflBytes.size) {
                 val sfi = (aflBytes[i].toInt() and 0xFF) ushr 3
                 val firstRec = aflBytes[i + 1].toInt() and 0xFF
                 val lastRec = aflBytes[i + 2].toInt() and 0xFF
-                for (rec in firstRec..lastRec) {
-                    if (reads >= 12) break
-                    val (recBody, recSw) = transceive(
-                        "READ RECORD (SFI $sfi #$rec)",
-                        buildReadRecordApdu(sfi, rec)
-                    )
-                    reads++
-                    if (recSw == "9000" && recBody.isNotEmpty()) {
-                        val recTags = BerTlvParser.flatten(BerTlvParser.parse(recBody))
-                        recTags.forEach { (k, v) -> if (!collectedTags.containsKey(k)) collectedTags[k] = v }
+                if (sfi in 1..31 && firstRec >= 1 && lastRec >= firstRec) {
+                    for (rec in firstRec..lastRec) {
+                        val pair = sfi to rec
+                        if (pair !in recordsToRead) recordsToRead.add(pair)
                     }
-                    if (recSw == "IO") break
                 }
                 i += 4
             }
         }
 
-        // 4. Query standard read-only GET DATA tags for offline balance & counters
-        val balances = mutableListOf<EmvBalanceItem>()
+        if (isRuPay || !gpoSucceeded) {
+            for (sfi in 1..4) {
+                for (rec in 1..3) {
+                    val pair = sfi to rec
+                    if (pair !in recordsToRead) recordsToRead.add(pair)
+                }
+            }
+        }
+
+        var readCount = 0
+        val maxReads = if (isRuPay) 20 else 14
+        for ((sfi, rec) in recordsToRead) {
+            if (readCount >= maxReads) break
+            val (recBody, recSw) = transceive(
+                "READ RECORD (SFI $sfi #$rec)",
+                buildReadRecordApdu(sfi, rec)
+            )
+            readCount++
+            if (recSw == "9000" && recBody.isNotEmpty()) {
+                val recTags = BerTlvParser.flatten(BerTlvParser.parse(recBody))
+                if (recTags.containsKey("DF33")) {
+                    hasDf33Service = true
+                    if (df33BalanceRs == null) {
+                        recTags["DF33"]?.let { df33Bytes ->
+                            df33BalanceRs = NcmcParser.parseDf33Balance(df33Bytes)
+                            df33BalanceRs?.let { bal ->
+                                balances.add(
+                                    EmvBalanceItem(
+                                        label = "NCMC Offline Wallet Balance",
+                                        amount = NcmcParser.formatInr(bal),
+                                        tag = "DF33"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                recTags.forEach { (k, v) -> if (!collectedTags.containsKey(k)) collectedTags[k] = v }
+            }
+            if (recSw == "IO") break
+        }
+
+        // Extract card metadata
+        val rawPan = collectedTags["5A"]?.toHex("")?.trimEnd('F', 'f')
+            ?: collectedTags["57"]?.toHex("")?.substringBefore('D')?.substringBefore('d')
+        val maskedPan = rawPan?.takeIf { it.length >= 8 }?.let { maskPan(it) }
+
+        val expiryRaw = collectedTags["5F24"]?.toHex("")
+            ?: collectedTags["57"]?.toHex("")?.let { t2 ->
+                val sep = t2.indexOfFirst { it == 'D' || it == 'd' }
+                if (sep >= 0 && sep + 5 <= t2.length) t2.substring(sep + 1, sep + 5) else null
+            }
+        val expiryFormatted = expiryRaw?.let {
+            if (it.length >= 4) "${it.substring(2, 4)}/${it.substring(0, 2)}" else it
+        }
+
+        val effectiveDateIso = collectedTags["5F25"]?.toHex("")?.let { raw ->
+            if (raw.length == 6) "20${raw.substring(0, 2)}-${raw.substring(2, 4)}-${raw.substring(4, 6)}" else null
+        }
+
+        val cardholder = collectedTags["5F20"]?.toString(Charsets.US_ASCII)?.trim()?.takeIf {
+            it.isNotBlank() && it != "/"
+        }
+
         val currencyCode = collectedTags["5F2A"]?.toHex("") ?: collectedTags["9F51"]?.toHex("") ?: ""
 
-        for ((tagHex, label) in BALANCE_TAGS) {
+        // 4. Scheme-appropriate read-only GET DATA balance tags (avoids misinterpreting envelope tags)
+        val extraBalanceTags = when {
+            isUnionPay -> listOf(
+                "9F79" to "EC Offline Balance",
+                "9F5D" to "Available Offline Spending Amount",
+                "9F77" to "EC Balance Limit"
+            )
+            isVisa -> listOf(
+                "9F5D" to "Available Offline Spending Amount"
+            )
+            else -> listOf(
+                "9F50" to "Offline Accumulator Balance"
+            )
+        }
+
+        for ((tagHex, label) in extraBalanceTags) {
             val tagBytes = tagHex.hexToBytes()
             val (body, sw) = transceive(
                 "GET DATA $tagHex ($label)",
@@ -214,7 +305,7 @@ object EmvCardReader {
             if (sw == "9000" && body.isNotEmpty()) {
                 val inner = BerTlvParser.flatten(BerTlvParser.parse(body))
                 val value = inner[tagHex] ?: body
-                if (value.isNotEmpty()) {
+                if (value.size == 6 && isValidBcd(value)) {
                     balances.add(
                         EmvBalanceItem(
                             label = label,
@@ -227,13 +318,50 @@ object EmvCardReader {
             if (sw == "IO") break
         }
 
-        val atcHex = queryCounter("9F36", "ATC", ::transceive)
-        val pinTryHex = queryCounter("9F17", "PIN Try Counter", ::transceive)
-
-        // 5. Attempt to read offline transaction log if card advertises Log Entry (9F4D)
+        // 5. Offline transaction logs
         val transactions = mutableListOf<EmvTransactionEntry>()
+        var ncmcVersion: String? = null
+        var cardLanguage: String? = null
         val logEntry = collectedTags["9F4D"]
-        if (logEntry != null && logEntry.size >= 2) {
+
+        if (isRuPay && hasDf33Service) {
+            val logSfi = logEntry?.takeIf { it.size >= 2 }?.get(0)?.toInt()?.and(0xFF) ?: 16
+            val maxRec = (logEntry?.takeIf { it.size >= 2 }?.get(1)?.toInt()?.and(0xFF) ?: 10).coerceAtMost(20)
+
+            val decodedCsas = mutableListOf<NcmcParser.CsaDecodeResult>()
+            for (rec in 1..maxRec) {
+                val (logBody, logSw) = transceive(
+                    "READ NCMC LOG (SFI $logSfi #$rec)",
+                    buildReadRecordApdu(logSfi, rec)
+                )
+                if (logSw == "9000" && logBody.isNotEmpty()) {
+                    val csaBytes = NcmcParser.extractCsaBytes(logBody)
+                    if (csaBytes != null) {
+                        NcmcParser.decodeCsa(csaBytes)?.let { decoded ->
+                            if (ncmcVersion == null) ncmcVersion = decoded.version
+                            if (cardLanguage == null) cardLanguage = decoded.language
+                            decodedCsas.add(decoded)
+                        }
+                    }
+                } else if (logSw.startsWith("6A") || logSw.startsWith("6C") || logSw == "IO") {
+                    break
+                }
+            }
+
+            val (ncmcTxns, latestHistBal) = NcmcParser.buildTransactions(decodedCsas, effectiveDateIso)
+            transactions.addAll(ncmcTxns)
+
+            // Fallback balance from latest transit log entry if DF33 wasn't in GPO
+            if (df33BalanceRs == null && latestHistBal != null) {
+                balances.add(
+                    EmvBalanceItem(
+                        label = "Last Recorded Offline Balance",
+                        amount = NcmcParser.formatInr(latestHistBal),
+                        tag = "CSA"
+                    )
+                )
+            }
+        } else if (logEntry != null && logEntry.size >= 2) {
             val logSfi = logEntry[0].toInt() and 0xFF
             val logMaxRecords = (logEntry[1].toInt() and 0xFF).coerceAtMost(20)
 
@@ -259,31 +387,13 @@ object EmvCardReader {
             }
         }
 
-        // Extract card metadata
-        val rawPan = collectedTags["5A"]?.toHex("")?.trimEnd('F', 'f')
-            ?: collectedTags["57"]?.toHex("")?.substringBefore('D')?.substringBefore('d')
-        val maskedPan = rawPan?.takeIf { it.length >= 8 }?.let { maskPan(it) }
-
-        val expiryRaw = collectedTags["5F24"]?.toHex("")
-            ?: collectedTags["57"]?.toHex("")?.let { t2 ->
-                val sep = t2.indexOfFirst { it == 'D' || it == 'd' }
-                if (sep >= 0 && sep + 5 <= t2.length) t2.substring(sep + 1, sep + 5) else null
-            }
-        val expiryFormatted = expiryRaw?.let {
-            if (it.length >= 4) "${it.substring(2, 4)}/${it.substring(0, 2)}" else it
-        }
-
-        val cardholder = collectedTags["5F20"]?.toString(Charsets.US_ASCII)?.trim()?.takeIf {
-            it.isNotBlank() && it != "/"
-        }
-
         val primaryLabel = selectedApp.preferredName.ifBlank { selectedApp.label }
-        val scheme = detectScheme(selectedApp.aid, primaryLabel)
+        val scheme = detectScheme(selectedApp.aid, primaryLabel, hasDf33Service)
 
         if (balances.isEmpty()) {
-            notes.add("No unauthenticated offline balance was exposed by this card. Bank/credit cards store account balances on the issuer's server, and some transit cards require issuer keys.")
+            notes.add("No unauthenticated offline balance was exposed by this card. Bank/credit cards store account balances on the issuer's server, and some prepaid cards require issuer keys or don't have NCMC offline service enabled.")
         }
-        if (transactions.isEmpty() && logEntry == null) {
+        if (transactions.isEmpty() && logEntry == null && !hasDf33Service) {
             notes.add("This card does not advertise an offline transaction log (tag 9F4D).")
         }
 
@@ -299,10 +409,48 @@ object EmvCardReader {
                 atc = atcHex?.toIntOrNull(16)?.toString(),
                 pinTryCounter = pinTryHex?.toIntOrNull(16)?.toString(),
                 transactions = transactions,
-                notes = notes
+                notes = notes,
+                effectiveDate = effectiveDateIso,
+                ncmcVersion = ncmcVersion,
+                cardLanguage = cardLanguage
             ),
             apduLog = apduLog
         )
+    }
+
+    private fun runStandardGpo(
+        collectedTags: LinkedHashMap<String, ByteArray>,
+        transceive: (String, ByteArray) -> Pair<ByteArray, String>
+    ): Boolean {
+        val pdolBytes = collectedTags["9F38"]
+        val pdolData = buildPdolData(pdolBytes)
+        val gpoDataField = byteArrayOf(0x83.toByte(), pdolData.size.toByte()) + pdolData
+        val gpoApdu = byteArrayOf(
+            0x80.toByte(), 0xA8.toByte(), 0x00, 0x00,
+            gpoDataField.size.toByte()
+        ) + gpoDataField + byteArrayOf(0x00)
+
+        val (gpoBody, gpoSw) = transceive("GET PROCESSING OPTIONS", gpoApdu)
+        if (gpoSw == "9000" && gpoBody.isNotEmpty()) {
+            val gpoTags = BerTlvParser.flatten(BerTlvParser.parse(gpoBody))
+            gpoTags.forEach { (k, v) -> if (!collectedTags.containsKey(k)) collectedTags[k] = v }
+
+            val format1 = gpoTags["80"]
+            if (format1 != null && format1.size >= 6) {
+                collectedTags["94"] = format1.copyOfRange(2, format1.size)
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun isValidBcd(bytes: ByteArray): Boolean {
+        for (b in bytes) {
+            val hi = (b.toInt() ushr 4) and 0x0F
+            val lo = b.toInt() and 0x0F
+            if (hi > 9 || lo > 9) return false
+        }
+        return true
     }
 
     private fun queryCounter(
@@ -382,12 +530,12 @@ object EmvCardReader {
 
         for ((tag, len) in entries) {
             val value = when (tag.uppercase()) {
-                "9F66" -> byteArrayOf(0x36, 0x00, 0x00, 0x00) // TTQ: contactless EMV read-only
-                "9F1A" -> byteArrayOf(0x03, 0x56)             // Country code: India (0356)
-                "5F2A" -> byteArrayOf(0x03, 0x56)             // Currency code: INR (0356)
-                "9A" -> today.hexToBytes()                    // Transaction date
-                "9F37" -> byteArrayOf(0x11, 0x22, 0x33, 0x44) // Unpredictable number
-                "9C" -> byteArrayOf(0x00)                     // Transaction type: purchase
+                "9F66" -> byteArrayOf(0x36, 0x00, 0x00, 0x00)
+                "9F1A" -> byteArrayOf(0x03, 0x56)
+                "5F2A" -> byteArrayOf(0x03, 0x56)
+                "9A" -> today.hexToBytes()
+                "9F37" -> byteArrayOf(0x11, 0x22, 0x33, 0x44)
+                "9C" -> byteArrayOf(0x00)
                 else -> ByteArray(len)
             }
             val padded = if (value.size == len) {
@@ -411,11 +559,12 @@ object EmvCardReader {
         return byteArrayOf(0x00, 0xB2.toByte(), recordNumber.toByte(), p2, 0x00)
     }
 
-    private fun detectScheme(aid: String, label: String): String {
+    private fun detectScheme(aid: String, label: String, hasDf33: Boolean): String {
         val upperAid = aid.uppercase()
         val upperLabel = label.uppercase()
         return when {
-            upperAid.startsWith("A000000524") || upperLabel.contains("RUPAY") || upperLabel.contains("NCMC") -> "RuPay / NCMC"
+            upperAid.startsWith("A000000524") || upperLabel.contains("RUPAY") || upperLabel.contains("NCMC") ->
+                if (hasDf33) "RuPay NCMC" else "RuPay"
             upperAid.startsWith("A000000003") || upperLabel.contains("VISA") -> "Visa"
             upperAid.startsWith("A000000004") || upperLabel.contains("MASTER") || upperLabel.contains("MAESTRO") -> "Mastercard"
             upperAid.startsWith("A000000025") || upperLabel.contains("AMEX") -> "American Express"

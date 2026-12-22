@@ -3,11 +3,12 @@
 A read-only Android application built with **Kotlin + Jetpack Compose (Material 3)** that scans all Android-supported NFC tag technologies and displays their publicly readable contents.
 
 ## Supported NFC Technologies
-- **IsoDep (ISO 14443-4 / EMV / Smart Cards / NCMC)**
+- **IsoDep (ISO 14443-4 / EMV / Smart Cards / RuPay NCMC)**
   - Selects PPSE (`2PAY.SYS.DDF01`), PSE fallback, and common payment/transit AIDs (RuPay/NCMC, Visa, Mastercard, Amex, Discover, JCB, UnionPay).
-  - Performs read-only `GET PROCESSING OPTIONS` and `READ RECORD` commands to extract public card metadata (application label, masked PAN, expiry, cardholder name).
-  - Attempts standard read-only `GET DATA` queries for offline balances (`9F79`, `9F5D`, `9F50`, `9F77`), ATC (`9F36`), PIN Try Counter (`9F17`), and exposed offline transaction logs (`9F4D` / `9F4F`).
+  - **RuPay PrePaid / NCMC (qSPARC)**: Uses the NCMC PDOL `GET PROCESSING OPTIONS` flow to extract offline wallet balance from tag `DF33` (bytes 23–28 BCD in paise → `₹`), plus PAN/expiry/effective date (with AFL + SFI `1..4` fallback) and 96-byte Common Service Area (CSA) transit history logs (SFI `16` / `9F4D`).
+  - Performs scheme-aware read-only `GET DATA` queries for offline balances (UnionPay `9F79`/`9F5D`/`9F77`, Visa `9F5D`, others `9F50`), ATC (`9F36`), PIN Try Counter (`9F17`), and exposed offline transaction logs (`9F4D` / `9F4F`).
   - Records full APDU exchange trace with status word meanings.
+  - *NCMC protocol layout adapted from open-source MIT-licensed research: [w0qs1/NCMC_Reader_App](https://github.com/w0qs1/NCMC_Reader_App) / [nkmason.dev](https://nkmason.dev/posts/reversing-ncmc-spec/).*
 - **NDEF / NdefFormatable** — Parses Text, URI, Smart Poster, MIME Media, Absolute URI, and External records.
 - **MIFARE Classic** — Reads metadata and accessible sectors using only standard documented default keys (`FF FF FF FF FF FF`, `A0 A1 A2 A3 A4 A5`, `D3 F7 D3 F7 D3 F7`); protected sectors are marked as locked.
 - **MIFARE Ultralight / Ultralight C** — Reads accessible 4-byte memory pages (hex + ASCII).

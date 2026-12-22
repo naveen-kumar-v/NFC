@@ -69,6 +69,9 @@ class ScanHistoryStore(context: Context) {
                 put("cardholderName", emv.cardholderName ?: JSONObject.NULL)
                 put("atc", emv.atc ?: JSONObject.NULL)
                 put("pinTryCounter", emv.pinTryCounter ?: JSONObject.NULL)
+                put("effectiveDate", emv.effectiveDate ?: JSONObject.NULL)
+                put("ncmcVersion", emv.ncmcVersion ?: JSONObject.NULL)
+                put("cardLanguage", emv.cardLanguage ?: JSONObject.NULL)
                 put("notes", JSONArray(emv.notes))
                 put("applications", JSONArray().apply {
                     emv.applications.forEach {
@@ -96,6 +99,8 @@ class ScanHistoryStore(context: Context) {
                                 .put("currency", it.currency)
                                 .put("txnType", it.txnType)
                                 .put("rawHex", it.rawHex)
+                                .put("balanceAfter", it.balanceAfter ?: JSONObject.NULL)
+                                .put("details", it.details ?: JSONObject.NULL)
                         )
                     }
                 })
@@ -176,10 +181,15 @@ class ScanHistoryStore(context: Context) {
                         amount = it.optString("amount"),
                         currency = it.optString("currency"),
                         txnType = it.optString("txnType"),
-                        rawHex = it.optString("rawHex")
+                        rawHex = it.optString("rawHex"),
+                        balanceAfter = it.optNullableString("balanceAfter"),
+                        details = it.optNullableString("details")
                     )
                 },
-                notes = e.optJSONArray("notes").toStringList()
+                notes = e.optJSONArray("notes").toStringList(),
+                effectiveDate = e.optNullableString("effectiveDate"),
+                ncmcVersion = e.optNullableString("ncmcVersion"),
+                cardLanguage = e.optNullableString("cardLanguage")
             )
         }
 
